@@ -188,8 +188,10 @@ class TaskViewSet(viewsets.ModelViewSet):
                                 #   is the series' latest occurrence. A newer one (done
                                 #   or not) supersedes it, so a daily series shows one
                                 #   row instead of one per missed day.
+                                # - an in-progress occurrence was actually started,
+                                #   so it keeps carrying over until it's done
                                 Q(recurring_task__isnull=False, status__in=Task.OPEN_STATUSES, category='task', begin_date__lt=day)
-                                & Q(pk=Subquery(latest_occurrence))
+                                & (Q(pk=Subquery(latest_occurrence)) | Q(status=Task.STATUS_IN_PROGRESS))
                             )
                             |
                             (

@@ -1404,6 +1404,26 @@ def test_active_on_missed_recurring_task_superseded_by_done_occurrence(
 
 
 @pytest.mark.django_db
+def test_active_on_in_progress_recurring_task_not_superseded(
+    auth_client, get_user, create_task, create_recurring_task
+):
+    """A started occurrence keeps carrying over after the next one is generated."""
+    today = date.today()
+    two_weeks_ago = today - timedelta(days=14)
+    rt = create_recurring_task(user=get_user, title="Sprint Cycle", frequency="biweekly",
+                               day_of_week=today.weekday(), start_date=two_weeks_ago)
+    started = create_task(title="Sprint Cycle", begin_date=two_weeks_ago,
+                          recurring_task=rt, category="task", user=get_user)
+    started.status = Task.STATUS_IN_PROGRESS
+    started.save()
+    create_task(title="Sprint Cycle", begin_date=today,
+                recurring_task=rt, category="task", user=get_user)
+
+    rows = [t for t in _daily_log(auth_client, today) if t["title"] == "Sprint Cycle"]
+    assert sorted(t["begin_date"] for t in rows) == [str(two_weeks_ago), str(today)]
+
+
+@pytest.mark.django_db
 def test_active_on_recurring_carry_over_is_per_series(auth_client, get_user, create_recurring_task):
     """Collapsing one series' occurrences must not hide another series' row."""
     today = date.today()
