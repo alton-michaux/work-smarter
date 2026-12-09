@@ -507,6 +507,10 @@ class TestSeriesEndDate:
         end = _series_end_date(self._parent(), "RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=3")
         assert end == date(2026, 11, 17)
 
+    def test_timed_series_with_date_only_until(self):
+        end = _series_end_date(self._parent(), "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20261207")
+        assert end == date(2026, 12, 8)
+
     def test_all_day_series_with_date_until(self):
         parent = {"start": {"date": "2026-11-02"}}
         end = _series_end_date(parent, "RRULE:FREQ=DAILY;UNTIL=20261104")
@@ -517,18 +521,18 @@ class TestSeriesEndDate:
 # Keeping Google-backed series in line with Google
 # ---------------------------------------------------------------------------
 
-def _not_found():
-    return HttpError(httplib2.Response({"status": 404}), b"Not Found")
+def _http_error(status):
+    return HttpError(httplib2.Response({"status": status}), b"error")
 
 
-def _parents(mock_service, by_id):
-    """Serve events().get() per eventId; a missing id raises 404."""
+def _parents(mock_service, by_id, missing_status=404):
+    """Serve events().get() per eventId; a missing id raises missing_status."""
     def get(calendarId, eventId):
         call = MagicMock()
         if eventId in by_id:
             call.execute.return_value = by_id[eventId]
         else:
-            call.execute.side_effect = _not_found()
+            call.execute.side_effect = _http_error(missing_status)
         return call
     mock_service.events.return_value.get.side_effect = get
 
@@ -647,7 +651,7 @@ class TestPullKeepsSeriesInSync:
 
         mock_service = MagicMock()
         mock_build.return_value = mock_service
-        _parents(mock_service, {})
+        _parents(mock_service, {}, missing_status=410)
         mock_service.events.return_value.list.return_value.execute.return_value = {"items": []}
 
         pull_events(get_user, date(2026, 12, 14), date(2026, 12, 14))
@@ -655,6 +659,122 @@ class TestPullKeepsSeriesInSync:
         rt.refresh_from_db()
         assert rt.is_active is False
         assert not Task.objects.filter(recurring_task=rt).exists()
+
+    @patch("api.services.google_calendar.build")
+    @patch("api.services.google_calendar._build_credentials")
+    def test_series_from_another_calendar_is_left_alone(self, mock_creds, mock_build, get_user):
+        # After switching calendars, series imported from the old one 404.
+        _make_token(get_user)
+        rt = _google_series(get_user, "series-work")
+        ensure_recurring_tasks_in_range(date(2099, 1, 1), date(2099, 1, 31), user=get_user)
+        count = Task.objects.filter(recurring_task=rt).count()
+
+        mock_service = MagicMock()
+        mock_build.return_value = mock_service
+        _parents(mock_service, {}, missing_status=404)
+        mock_service.events.return_value.list.return_value.execute.return_value = {"items": []}
+
+        pull_events(get_user, date(2026, 12, 14), date(2026, 12, 14))
+
+        rt.refresh_from_db()
+        assert rt.is_active is True
+        assert Task.objects.filter(recurring_task=rt).count() == count
+
+    @patch("api.services.google_calendar.build")
+    @patch("api.services.google_calendar._build_credentials")
+    def test_attendees_of_one_series_each_get_their_own(self, mock_creds, mock_build, get_user):
+        other = User.objects.create_user(username="other", email="other@example.com", password="pw-12345678")
+        _google_series(other, "series-shared")
+        _make_token(get_user)
+
+        mock_service = MagicMock()
+        mock_build.return_value = mock_service
+        _parents(mock_service, {"series-shared": _weekly_parent("series-shared")})
+        mock_service.events.return_value.list.return_value.execute.return_value = {
+            "items": [_instance("evt-1214", "series-shared", "2026-12-14")],
+        }
+
+        pull_events(get_user, date(2026, 12, 14), date(2026, 12, 14))
+
+        mine = RecurringTask.objects.get(user=get_user, google_recurring_event_id="series-shared")
+        task = Task.objects.get(user=get_user, google_event_id="evt-1214")
+        assert task.recurring_task == mine
+
+    @patch("api.services.google_calendar.build")
+    @patch("api.services.google_calendar._build_credentials")
+    def test_removing_the_end_in_google_reopens_the_series(self, mock_creds, mock_build, get_user):
+        _make_token(get_user)
+        rt = _google_series(
+            get_user, "series-1", end_date=date(2026, 12, 1), google_end_date=date(2026, 12, 1)
+        )
+
+        mock_service = MagicMock()
+        mock_build.return_value = mock_service
+        _parents(mock_service, {"series-1": _weekly_parent("series-1")})
+        mock_service.events.return_value.list.return_value.execute.return_value = {"items": []}
+
+        pull_events(get_user, date(2026, 11, 2), date(2026, 11, 2))
+
+        rt.refresh_from_db()
+        assert rt.end_date is None
+        assert rt.google_end_date is None
+
+    @patch("api.services.google_calendar.build")
+    @patch("api.services.google_calendar._build_credentials")
+    def test_local_earlier_end_survives_pull(self, mock_creds, mock_build, get_user):
+        # "Delete this and all future" set end_date locally; Google ends later.
+        _make_token(get_user)
+        rt = _google_series(get_user, "series-1", end_date=date(2026, 12, 14))
+
+        mock_service = MagicMock()
+        mock_build.return_value = mock_service
+        _parents(mock_service, {
+            "series-1": _weekly_parent("series-1", "RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=20"),
+        })
+        mock_service.events.return_value.list.return_value.execute.return_value = {"items": []}
+
+        pull_events(get_user, date(2026, 11, 2), date(2026, 11, 2))
+
+        rt.refresh_from_db()
+        assert rt.end_date == date(2026, 12, 14)
+        assert rt.google_end_date == date(2027, 3, 16)
+
+        ensure_recurring_tasks_in_range(date(2026, 12, 14), date(2027, 1, 31), user=get_user)
+        assert not Task.objects.filter(recurring_task=rt).exists()
+
+    @patch("api.services.google_calendar.build")
+    @patch("api.services.google_calendar._build_credentials")
+    def test_keeps_stub_with_notes(self, mock_creds, mock_build, get_user):
+        _make_token(get_user)
+        rt = _google_series(get_user, "series-1")
+        ensure_recurring_tasks_in_range(date(2026, 12, 14), date(2026, 12, 14), user=get_user)
+        Task.objects.filter(recurring_task=rt).update(description="Agenda: Q1 planning")
+
+        mock_service = MagicMock()
+        mock_build.return_value = mock_service
+        _parents(mock_service, {"series-1": _weekly_parent("series-1")})
+        mock_service.events.return_value.list.return_value.execute.return_value = {"items": []}
+
+        pull_events(get_user, date(2026, 12, 14), date(2026, 12, 14))
+
+        assert Task.objects.filter(recurring_task=rt, begin_date=date(2026, 12, 14)).exists()
+
+    @patch("api.services.google_calendar.build")
+    @patch("api.services.google_calendar._build_credentials")
+    def test_imports_event_already_under_way(self, mock_creds, mock_build, get_user):
+        _make_token(get_user)
+        mock_service = MagicMock()
+        mock_build.return_value = mock_service
+        mock_service.events.return_value.list.return_value.execute.return_value = {
+            "items": [{
+                "id": "evt-conf", "summary": "Conference", "status": "confirmed",
+                "start": {"date": "2026-12-13"}, "end": {"date": "2026-12-17"},
+            }],
+        }
+
+        result = pull_events(get_user, date(2026, 12, 14), date(2026, 12, 20))
+
+        assert result["imported"] == 1
 
     @patch("api.services.google_calendar.build")
     @patch("api.services.google_calendar._build_credentials")

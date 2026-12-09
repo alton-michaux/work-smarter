@@ -246,7 +246,10 @@ class RecurringTask(models.Model):
     is_active = models.BooleanField(default=True)
     last_generated_at = models.DateField(null=True, blank=True)
     skip_weekends = models.BooleanField(default=False)
-    google_recurring_event_id = models.CharField(max_length=255, null=True, blank=True, unique=True)
+    google_recurring_event_id = models.CharField(max_length=255, null=True, blank=True)
+    # Google's own end for the series (exclusive, from UNTIL/COUNT), kept apart
+    # from end_date so a local "delete this and future" survives later pulls.
+    google_end_date = models.DateField(null=True, blank=True)
     # Generated occurrences are filed as subtasks of this task. Their
     # begin_date follows the series; subtasks needn't share the parent's date.
     parent = models.ForeignKey(
@@ -256,6 +259,16 @@ class RecurringTask(models.Model):
         on_delete=models.SET_NULL,
         related_name='recurring_children',
     )
+
+    class Meta:
+        constraints = [
+            # Attendees of one Google series share its event id, so the id is
+            # only unique per user.
+            models.UniqueConstraint(
+                fields=["user", "google_recurring_event_id"],
+                name="uniq_google_series_per_user",
+            )
+        ]
 
 class RecurringTaskException(models.Model):
     TYPE_SKIP = "skip"
