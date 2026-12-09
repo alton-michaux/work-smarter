@@ -176,19 +176,130 @@ def _parse_rrule(rrule_string: str, start_date) -> dict:
     return {"frequency": frequency, "day_of_week": day_of_week}
 
 
-def _fetch_recurring_task_map(service, calendar_id, recurring_event_ids: set, user, user_projects) -> dict:
+def _series_end_date(parent: dict, rrule_string: str):
     """
-    For each Google recurring event ID, fetch the parent event, parse its RRULE,
-    and get_or_create a RecurringTask. Returns a dict mapping google_recurring_event_id → RecurringTask.
+    Return the exclusive end date (RecurringTask.end_date semantics) for a Google
+    series whose RRULE carries UNTIL or COUNT, or None if the series is open-ended.
+
+    Google ends a series this way when it is split ("this and following events")
+    or given an end, so the old half stops producing occurrences.
+    """
+    from dateutil.rrule import rrulestr
+    from zoneinfo import ZoneInfo
+
+    rule = rrule_string.replace("RRULE:", "")
+    parts = dict(p.split("=", 1) for p in rule.split(";") if "=" in p)
+    if "UNTIL" not in parts and "COUNT" not in parts:
+        return None
+
+    start = parent.get("start", {})
+    if "dateTime" in start:
+        dtstart = datetime.fromisoformat(start["dateTime"])
+        tz_name = start.get("timeZone")
+        if tz_name:
+            try:
+                dtstart = dtstart.astimezone(ZoneInfo(tz_name))
+            except Exception:
+                pass
+    else:
+        dtstart = datetime.combine(date_type.fromisoformat(start["date"]), datetime.min.time())
+        if parts.get("UNTIL", "").endswith("Z"):
+            dtstart = dtstart.replace(tzinfo=dt_timezone.utc)
+
+    try:
+        occurrences = list(rrulestr(rule, dtstart=dtstart))
+    except (ValueError, TypeError) as e:
+        logger.warning(f"Could not expand RRULE {rrule_string!r}: {e}")
+        return None
+
+    if not occurrences:
+        return dtstart.date()
+    return occurrences[-1].date() + timedelta(days=1)
+
+
+def _drop_untouched_stubs(stubs, recurring_task) -> int:
+    """
+    Delete generated occurrences that Google no longer backs, leaving any the user
+    has worked on (started, finished, or given subtasks). Each deleted date gets a
+    skip exception so ensure_recurring_tasks_in_range doesn't regenerate it.
+    """
+    from api.models import RecurringTaskException, Task
+
+    stubs = stubs.filter(
+        google_event_id__isnull=True,
+        status=Task.STATUS_OPEN,
+        children__isnull=True,
+    ).distinct()
+    dropped = 0
+    for stub in stubs:
+        RecurringTaskException.objects.get_or_create(
+            user=stub.user,
+            recurring_task=recurring_task,
+            date=stub.begin_date,
+            type=RecurringTaskException.TYPE_SKIP,
+        )
+        stub.delete()
+        dropped += 1
+    if dropped:
+        logger.info(f"Dropped {dropped} stale occurrence(s) of RecurringTask {recurring_task.id}")
+    return dropped
+
+
+def _end_series(rt, end_date=None) -> None:
+    """Stop a Google-backed series: set its end (or deactivate it) and drop stubs past it."""
+    from api.models import Task
+
+    if end_date is None:
+        rt.is_active = False
+        rt.save(update_fields=["is_active"])
+        cutoff = timezone.localdate()
+    else:
+        rt.end_date = end_date
+        rt.save(update_fields=["end_date"])
+        cutoff = end_date
+    _drop_untouched_stubs(
+        Task.objects.filter(user=rt.user, recurring_task=rt, begin_date__gte=cutoff), rt
+    )
+
+
+def _sync_recurring_series(service, calendar_id, recurring_event_ids: set, user, user_projects) -> dict:
+    """
+    Fetch the parent event of every Google series seen in this pull plus every
+    Google-backed RecurringTask the user still has active, and bring each
+    RecurringTask in line with Google: create it if new, record an end
+    (UNTIL/COUNT), or deactivate it if the series was deleted.
+
+    Returns {google_recurring_event_id: RecurringTask} for the series Google
+    confirmed are live, so the caller can link instances and reconcile stubs.
     """
     from api.models import RecurringTask
 
+    known = {
+        rt.google_recurring_event_id: rt
+        for rt in RecurringTask.objects.filter(
+            user=user, google_recurring_event_id__isnull=False
+        )
+    }
+    active_known = {gid for gid, rt in known.items() if rt.is_active}
+
     result = {}
-    for parent_id in recurring_event_ids:
+    for parent_id in set(recurring_event_ids) | active_known:
+        rt = known.get(parent_id)
         try:
             parent = service.events().get(calendarId=calendar_id, eventId=parent_id).execute()
         except HttpError as e:
-            logger.warning(f"Could not fetch parent event {parent_id}: {e}")
+            status = getattr(getattr(e, "resp", None), "status", None)
+            if rt and rt.is_active and status in (404, 410):
+                logger.info(f"Google series {parent_id} is gone; deactivating RecurringTask {rt.id}")
+                _end_series(rt)
+            else:
+                logger.warning(f"Could not fetch parent event {parent_id}: {e}")
+            continue
+
+        if parent.get("status") == "cancelled":
+            if rt and rt.is_active:
+                logger.info(f"Google series {parent_id} was cancelled; deactivating RecurringTask {rt.id}")
+                _end_series(rt)
             continue
 
         recurrence_rules = parent.get("recurrence", [])
@@ -198,26 +309,28 @@ def _fetch_recurring_task_map(service, calendar_id, recurring_event_ids: set, us
 
         start = parent.get("start", {})
         start_date, _ = _parse_google_event_datetime(start)
-        title = parent.get("summary") or "(No title)"
-        description = parent.get("description") or ""
-        project = _match_project(title, user_projects, description)
-        rrule_fields = _parse_rrule(rrule_string, start_date)
+        end_date = _series_end_date(parent, rrule_string)
 
-        rt, created = RecurringTask.objects.get_or_create(
-            google_recurring_event_id=parent_id,
-            defaults={
-                "user": user,
-                "title": title,
-                "category": "meeting",
-                "start_date": start_date,
-                "project": project,
-                "is_active": True,
-                **rrule_fields,
-            },
-        )
-        result[parent_id] = rt
-        if created:
+        if rt is None:
+            title = parent.get("summary") or "(No title)"
+            description = parent.get("description") or ""
+            rt = RecurringTask.objects.create(
+                user=user,
+                google_recurring_event_id=parent_id,
+                title=title,
+                category="meeting",
+                start_date=start_date,
+                end_date=end_date,
+                project=_match_project(title, user_projects, description),
+                is_active=True,
+                **_parse_rrule(rrule_string, start_date),
+            )
             logger.info(f"Created RecurringTask {rt.id} for Google recurring event {parent_id}")
+        elif end_date is not None and rt.end_date != end_date:
+            logger.info(f"Google series {parent_id} ends {end_date}; updating RecurringTask {rt.id}")
+            _end_series(rt, end_date)
+
+        result[parent_id] = rt
 
     return result
 
@@ -238,6 +351,27 @@ def _match_project(title: str, projects, description: str = "") -> object | None
     return best
 
 
+def _list_events(service, calendar_id, time_min, time_max) -> list:
+    """All single-instance events in the window, following nextPageToken."""
+    items = []
+    page_token = None
+    while True:
+        kwargs = {
+            "calendarId": calendar_id,
+            "timeMin": time_min,
+            "timeMax": time_max,
+            "singleEvents": True,
+            "orderBy": "startTime",
+        }
+        if page_token:
+            kwargs["pageToken"] = page_token
+        page = service.events().list(**kwargs).execute()
+        items.extend(page.get("items", []))
+        page_token = page.get("nextPageToken")
+        if not page_token:
+            return items
+
+
 def pull_events(user, date_from: date_type, date_to: date_type) -> dict:
     """
     Fetch events from the user's selected Google Calendar between date_from
@@ -255,26 +389,23 @@ def pull_events(user, date_from: date_type, date_to: date_type) -> dict:
     service, token_record = get_calendar_service(user)
     calendar_id = token_record.selected_calendar_id or "primary"
 
-    time_min = datetime.combine(date_from, datetime.min.time()).replace(tzinfo=dt_timezone.utc).isoformat()
-    time_max = datetime.combine(date_to, datetime.max.time()).replace(tzinfo=dt_timezone.utc).isoformat()
+    # Pad the window by a day each side: event dates are local to the calendar,
+    # so a UTC-bounded window would miss late-evening or early-morning events at
+    # the edges, and reconciliation below needs every instance in range.
+    time_min = datetime.combine(date_from - timedelta(days=1), datetime.min.time()).replace(tzinfo=dt_timezone.utc).isoformat()
+    time_max = datetime.combine(date_to + timedelta(days=1), datetime.max.time()).replace(tzinfo=dt_timezone.utc).isoformat()
 
     try:
-        result = (
-            service.events()
-            .list(
-                calendarId=calendar_id,
-                timeMin=time_min,
-                timeMax=time_max,
-                singleEvents=True,
-                orderBy="startTime",
-            )
-            .execute()
-        )
+        fetched = _list_events(service, calendar_id, time_min, time_max)
     except HttpError as e:
         logger.error(f"Google Calendar API error pulling events for user {user.id}: {e}")
         raise
 
-    events = result.get("items", [])
+    events = [
+        e for e in fetched
+        if "start" not in e
+        or date_from <= _parse_google_event_datetime(e["start"])[0] <= date_to
+    ]
     existing_ids = set(
         Task.objects.filter(user=user, google_event_id__isnull=False)
         .values_list("google_event_id", flat=True)
@@ -299,9 +430,9 @@ def pull_events(user, date_from: date_type, date_to: date_type) -> dict:
     recurring_parent_ids = {
         e["recurringEventId"] for e in valid_events if e.get("recurringEventId")
     }
-    recurring_task_map = _fetch_recurring_task_map(
+    recurring_task_map = _sync_recurring_series(
         service, calendar_id, recurring_parent_ids, user, user_projects
-    ) if recurring_parent_ids else {}
+    )
 
     imported = 0
     skipped = 0
@@ -408,7 +539,34 @@ def pull_events(user, date_from: date_type, date_to: date_type) -> dict:
         imported += 1
         logger.info(f"Pulled Google Calendar event {event_id} as task {task.id} for user {user.id}")
 
+    _reconcile_series_stubs(user, date_from, date_to, valid_events, recurring_task_map)
+
     return {"imported": imported, "skipped": skipped, "tasks": created_tasks}
+
+
+def _reconcile_series_stubs(user, date_from, date_to, valid_events, recurring_task_map) -> None:
+    """
+    Within the pulled window, Google is the source of truth for its series: a
+    generated occurrence on a date where the series has no instance (cancelled,
+    moved to another day, or past a split) is stale, so drop it.
+    """
+    from api.models import Task
+
+    instance_dates = {}
+    for event in valid_events:
+        rt = recurring_task_map.get(event.get("recurringEventId"))
+        if rt:
+            begin_date, _ = _parse_google_event_datetime(event.get("start", {}))
+            instance_dates.setdefault(rt.id, set()).add(begin_date)
+
+    for rt in recurring_task_map.values():
+        stubs = Task.objects.filter(
+            user=user,
+            recurring_task=rt,
+            begin_date__gte=date_from,
+            begin_date__lte=date_to,
+        ).exclude(begin_date__in=instance_dates.get(rt.id, set()))
+        _drop_untouched_stubs(stubs, rt)
 
 
 def push_deadline(task, user) -> str:

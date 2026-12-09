@@ -6,8 +6,20 @@ from unittest.mock import MagicMock, patch
 import pytest
 from django.contrib.auth import get_user_model
 
-from api.models import CalendarBlacklist, GoogleCalendarToken, Project, RecurringTask, Task
-from api.services.google_calendar import _build_event_body, _match_project, _parse_rrule, push_meeting, pull_events, push_deadline
+import httplib2
+from googleapiclient.errors import HttpError
+
+from api.models import CalendarBlacklist, GoogleCalendarToken, Project, RecurringTask, RecurringTaskException, Task
+from api.services.google_calendar import (
+    _build_event_body,
+    _match_project,
+    _parse_rrule,
+    _series_end_date,
+    push_meeting,
+    pull_events,
+    push_deadline,
+)
+from api.services.recurring_tasks import ensure_recurring_tasks_in_range
 
 User = get_user_model()
 
@@ -476,6 +488,210 @@ class TestParseRrule:
         # "1MO" means first Monday of the month — ordinal stripped, day extracted
         result = _parse_rrule("RRULE:FREQ=MONTHLY;BYDAY=1MO", date(2026, 4, 10))
         assert result["day_of_week"] == 0
+
+
+class TestSeriesEndDate:
+    def _parent(self, start="2026-11-02T10:30:00-05:00", tz="America/New_York"):
+        return {"start": {"dateTime": start, "timeZone": tz}}
+
+    def test_open_ended_series_has_no_end(self):
+        assert _series_end_date(self._parent(), "RRULE:FREQ=WEEKLY;BYDAY=MO") is None
+
+    def test_split_series_ends_after_last_real_occurrence(self):
+        # Google ends the old half of a split one second before the new half's
+        # first instance (Mon 2026-12-07 10:30 ET). Its last occurrence is 11-30.
+        end = _series_end_date(self._parent(), "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20261207T152959Z")
+        assert end == date(2026, 12, 1)
+
+    def test_count_limits_series(self):
+        end = _series_end_date(self._parent(), "RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=3")
+        assert end == date(2026, 11, 17)
+
+    def test_all_day_series_with_date_until(self):
+        parent = {"start": {"date": "2026-11-02"}}
+        end = _series_end_date(parent, "RRULE:FREQ=DAILY;UNTIL=20261104")
+        assert end == date(2026, 11, 5)
+
+
+# ---------------------------------------------------------------------------
+# Keeping Google-backed series in line with Google
+# ---------------------------------------------------------------------------
+
+def _not_found():
+    return HttpError(httplib2.Response({"status": 404}), b"Not Found")
+
+
+def _parents(mock_service, by_id):
+    """Serve events().get() per eventId; a missing id raises 404."""
+    def get(calendarId, eventId):
+        call = MagicMock()
+        if eventId in by_id:
+            call.execute.return_value = by_id[eventId]
+        else:
+            call.execute.side_effect = _not_found()
+        return call
+    mock_service.events.return_value.get.side_effect = get
+
+
+def _weekly_parent(event_id, rrule="RRULE:FREQ=WEEKLY;BYDAY=MO", start="2026-11-02T10:30:00-05:00"):
+    return {
+        "id": event_id,
+        "summary": "Tech Team Standup",
+        "status": "confirmed",
+        "recurrence": [rrule],
+        "start": {"dateTime": start, "timeZone": "America/New_York"},
+        "end": {"dateTime": start.replace("10:30", "11:00"), "timeZone": "America/New_York"},
+    }
+
+
+def _instance(event_id, series_id, day):
+    return {
+        **_gcal_event(event_id, "Tech Team Standup", f"{day}T10:30:00-05:00", f"{day}T11:00:00-05:00"),
+        "recurringEventId": series_id,
+    }
+
+
+def _google_series(user, google_id, **kwargs):
+    defaults = dict(
+        user=user, title="Tech Team Standup", category="meeting", frequency="weekly",
+        day_of_week=0, start_date=date(2026, 11, 2), google_recurring_event_id=google_id,
+    )
+    defaults.update(kwargs)
+    return RecurringTask.objects.create(**defaults)
+
+
+@pytest.mark.django_db
+class TestPullKeepsSeriesInSync:
+    @patch("api.services.google_calendar.build")
+    @patch("api.services.google_calendar._build_credentials")
+    def test_split_series_stops_old_half_generating_duplicates(self, mock_creds, mock_build, get_user):
+        _make_token(get_user)
+        old = _google_series(get_user, "series-old")
+        ensure_recurring_tasks_in_range(date(2026, 12, 14), date(2026, 12, 28), user=get_user)
+        assert Task.objects.filter(recurring_task=old).count() == 3
+
+        mock_service = MagicMock()
+        mock_build.return_value = mock_service
+        _parents(mock_service, {
+            "series-old": _weekly_parent("series-old", "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20261207T152959Z"),
+            "series-new": _weekly_parent("series-new", start="2026-12-07T10:30:00-05:00"),
+        })
+        mock_service.events.return_value.list.return_value.execute.return_value = {
+            "items": [_instance("evt-1214", "series-new", "2026-12-14")],
+        }
+
+        pull_events(get_user, date(2026, 12, 14), date(2026, 12, 14))
+
+        old.refresh_from_db()
+        assert old.end_date == date(2026, 12, 1)
+        # Stubs past the old series' end are gone, in and beyond the pulled window.
+        assert not Task.objects.filter(recurring_task=old).exists()
+
+        # And the daily log doesn't bring them back.
+        ensure_recurring_tasks_in_range(date(2026, 12, 7), date(2027, 1, 4), user=get_user)
+        assert not Task.objects.filter(recurring_task=old).exists()
+        day = Task.objects.filter(user=get_user, begin_date=date(2026, 12, 14))
+        assert list(day.values_list("google_event_id", flat=True)) == ["evt-1214"]
+
+    @patch("api.services.google_calendar.build")
+    @patch("api.services.google_calendar._build_credentials")
+    def test_cancelled_instance_drops_stub_and_skips_date(self, mock_creds, mock_build, get_user):
+        _make_token(get_user)
+        rt = _google_series(get_user, "series-1")
+        ensure_recurring_tasks_in_range(date(2026, 12, 14), date(2026, 12, 21), user=get_user)
+
+        mock_service = MagicMock()
+        mock_build.return_value = mock_service
+        _parents(mock_service, {"series-1": _weekly_parent("series-1")})
+        # 12-14 was cancelled in Google; only 12-21 comes back.
+        mock_service.events.return_value.list.return_value.execute.return_value = {
+            "items": [_instance("evt-1221", "series-1", "2026-12-21")],
+        }
+
+        pull_events(get_user, date(2026, 12, 14), date(2026, 12, 21))
+
+        assert list(
+            Task.objects.filter(recurring_task=rt).values_list("begin_date", "google_event_id")
+        ) == [(date(2026, 12, 21), "evt-1221")]
+        assert RecurringTaskException.objects.filter(recurring_task=rt, date=date(2026, 12, 14)).exists()
+
+        ensure_recurring_tasks_in_range(date(2026, 12, 14), date(2026, 12, 14), user=get_user)
+        assert not Task.objects.filter(recurring_task=rt, begin_date=date(2026, 12, 14)).exists()
+
+    @patch("api.services.google_calendar.build")
+    @patch("api.services.google_calendar._build_credentials")
+    def test_keeps_stubs_the_user_has_worked_on(self, mock_creds, mock_build, get_user):
+        _make_token(get_user)
+        rt = _google_series(get_user, "series-1")
+        done = Task.objects.create(
+            user=get_user, recurring_task=rt, title="Tech Team Standup", category="meeting",
+            begin_date=date(2026, 12, 14), status=Task.STATUS_DONE, end_date=date(2026, 12, 14),
+        )
+
+        mock_service = MagicMock()
+        mock_build.return_value = mock_service
+        _parents(mock_service, {"series-1": _weekly_parent("series-1")})
+        mock_service.events.return_value.list.return_value.execute.return_value = {"items": []}
+
+        pull_events(get_user, date(2026, 12, 14), date(2026, 12, 14))
+
+        assert Task.objects.filter(pk=done.pk).exists()
+
+    @patch("api.services.google_calendar.build")
+    @patch("api.services.google_calendar._build_credentials")
+    def test_deleted_series_is_deactivated(self, mock_creds, mock_build, get_user):
+        _make_token(get_user)
+        rt = _google_series(get_user, "series-gone")
+        ensure_recurring_tasks_in_range(date(2099, 1, 1), date(2099, 1, 31), user=get_user)
+        assert Task.objects.filter(recurring_task=rt).exists()
+
+        mock_service = MagicMock()
+        mock_build.return_value = mock_service
+        _parents(mock_service, {})
+        mock_service.events.return_value.list.return_value.execute.return_value = {"items": []}
+
+        pull_events(get_user, date(2026, 12, 14), date(2026, 12, 14))
+
+        rt.refresh_from_db()
+        assert rt.is_active is False
+        assert not Task.objects.filter(recurring_task=rt).exists()
+
+    @patch("api.services.google_calendar.build")
+    @patch("api.services.google_calendar._build_credentials")
+    def test_transient_error_leaves_series_alone(self, mock_creds, mock_build, get_user):
+        _make_token(get_user)
+        rt = _google_series(get_user, "series-1")
+        ensure_recurring_tasks_in_range(date(2026, 12, 14), date(2026, 12, 14), user=get_user)
+
+        mock_service = MagicMock()
+        mock_build.return_value = mock_service
+        mock_service.events.return_value.get.return_value.execute.side_effect = HttpError(
+            httplib2.Response({"status": 503}), b"Backend Error"
+        )
+        mock_service.events.return_value.list.return_value.execute.return_value = {"items": []}
+
+        pull_events(get_user, date(2026, 12, 14), date(2026, 12, 14))
+
+        rt.refresh_from_db()
+        assert rt.is_active is True
+        assert Task.objects.filter(recurring_task=rt, begin_date=date(2026, 12, 14)).exists()
+
+    @patch("api.services.google_calendar.build")
+    @patch("api.services.google_calendar._build_credentials")
+    def test_follows_pagination(self, mock_creds, mock_build, get_user):
+        _make_token(get_user)
+        mock_service = MagicMock()
+        mock_build.return_value = mock_service
+        mock_service.events.return_value.list.return_value.execute.side_effect = [
+            {"items": [_gcal_event("evt-a", "A", "2026-04-10T09:00:00+00:00", "2026-04-10T09:30:00+00:00")],
+             "nextPageToken": "p2"},
+            {"items": [_gcal_event("evt-b", "B", "2026-04-10T10:00:00+00:00", "2026-04-10T10:30:00+00:00")]},
+        ]
+
+        result = pull_events(get_user, date(2026, 4, 10), date(2026, 4, 10))
+
+        assert result["imported"] == 2
+        assert mock_service.events.return_value.list.call_args.kwargs["pageToken"] == "p2"
 
 
 # ---------------------------------------------------------------------------
