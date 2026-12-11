@@ -5,6 +5,11 @@ import { User, AuthContextType } from 'types/types';
 import { getCsrfHeaders } from 'lib/csrf';
 import { API_URL } from 'lib/api';
 import { errorMessage } from 'lib/errors';
+import { installAuthFetch } from 'lib/authFetch';
+
+// Module scope so it's in place before any provider's mount effect fires
+// its first API request (child effects run before AuthProvider's).
+installAuthFetch();
 
 
 const AuthContext = createContext<AuthContextType | null>(null);

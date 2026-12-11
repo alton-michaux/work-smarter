@@ -18,7 +18,7 @@ export default function ResumeViewPage() {
   const { id } = router.query;
   const { resumes, fetchResumes, deleteResume, downloadResume, analyzeResume, generateResume, downloadGeneratedResume, isLoading, hasFetched, error } = useResumes();
   const { getAuthHeaders } = useAPI();
-  const { refreshAccessToken, loggedIn, isLoading: isAuthLoading } = useAuth();
+  const { loggedIn, isLoading: isAuthLoading } = useAuth();
   const [resume, setResume] = useState<Resume | null>(null);
   // The PDF preview for one resume; url is null when the download failed.
   const [preview, setPreview] = useState<{ resumeId: number; url: string | null } | null>(null);
@@ -52,19 +52,11 @@ export default function ResumeViewPage() {
     const resumeId = resume.id;
 
     const fetchBlob = async () => {
-      let res = await fetch(`${API_URL}/resumes/${resume.id}/download/`, {
+      // 401 → refresh → retry is handled globally by lib/authFetch.
+      const res = await fetch(`${API_URL}/resumes/${resume.id}/download/`, {
         credentials: 'include',
         headers: getAuthHeaders(),
       });
-      if (res.status === 401) {
-        const refreshed = await refreshAccessToken();
-        if (refreshed) {
-          res = await fetch(`${API_URL}/resumes/${resume.id}/download/`, {
-            credentials: 'include',
-            headers: getAuthHeaders(),
-          });
-        }
-      }
       if (!res.ok) throw new Error(`Failed to load preview (${res.status})`);
       return res.blob();
     };
