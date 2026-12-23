@@ -129,7 +129,7 @@ setuptools==84.1.0
 simplejson==3.16.0
 six==1.17.0
 sos==0.24.5
-sqlparse==0.6.0
+sqlparse==0.6.1
 ssh-import-id==5.10
 tdigest==0.5.2.2
 testresources==2.0.1
